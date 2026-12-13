@@ -1,5 +1,6 @@
 #include "memory.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 
@@ -7,7 +8,17 @@ MemoryBus::MemoryBus(MmioBus& mmio)
     : mmio_(mmio),
       low_sram_(LOW_SRAM_SIZE, 0),
       sdram_(SDRAM_SIZE, 0),
-      iram_(IRAM_SIZE, 0) {}
+      iram_(IRAM_SIZE, 0) {
+    flush_tlb();
+}
+
+void MemoryBus::flush_tlb() {
+    tlb_gen_++;
+    for (auto& e : tlb_) {
+        e.tag = 0xFFFFFFFFu;
+        e.host_page = nullptr;
+    }
+}
 
 bool MemoryBus::load_binary(const std::wstring& path, uint32_t phys_addr, bool mirror_low_vectors) {
     FILE* f = _wfopen(path.c_str(), L"rb");
@@ -44,6 +55,7 @@ bool MemoryBus::load_binary(const std::wstring& path, uint32_t phys_addr, bool m
         phys_write32_checked(0x00003934u, 0x2020200Au);
     }
 
+    flush_tlb();
     return true;
 }
 
@@ -99,9 +111,11 @@ uint32_t MemoryBus::phys_read32(uint32_t pa) const {
     return v;
 }
 
-bool MemoryBus::translate(uint32_t va, uint32_t& pa, bool /*is_write*/, uint32_t pc) {
+bool MemoryBus::translate_internal(uint32_t va, uint32_t& pa, bool /*is_write*/, uint32_t pc, bool& cacheable_4k) {
+    cacheable_4k = false;
     if (!mmu_enabled_) {
         pa = va;
+        cacheable_4k = true;
         return true;
     }
 
@@ -122,6 +136,7 @@ bool MemoryBus::translate(uint32_t va, uint32_t& pa, bool /*is_write*/, uint32_t
     if (l1_type == 2u) {
         // 1 MB Section
         pa = (l1_desc & 0xFFF00000u) | (va & 0x000FFFFFu);
+        cacheable_4k = true;
         return true;
     }
     if (l1_type == 1u) {
@@ -137,11 +152,13 @@ bool MemoryBus::translate(uint32_t va, uint32_t& pa, bool /*is_write*/, uint32_t
         if (l2_type == 1u) {
             // 64 KB Large Page
             pa = (l2_desc & 0xFFFF0000u) | (va & 0xFFFFu);
+            cacheable_4k = true;
             return true;
         }
         if (l2_type == 2u || l2_type == 3u) {
             // 4 KB Small Page (or ARMv5 extended small page)
             pa = (l2_desc & 0xFFFFF000u) | (va & 0xFFFu);
+            cacheable_4k = true;
             return true;
         }
     } else if (l1_type == 3u) {
@@ -156,10 +173,12 @@ bool MemoryBus::translate(uint32_t va, uint32_t& pa, bool /*is_write*/, uint32_t
         uint32_t l2_type = l2_desc & 3u;
         if (l2_type == 1u) {
             pa = (l2_desc & 0xFFFF0000u) | (va & 0xFFFFu);
+            cacheable_4k = true;
             return true;
         }
         if (l2_type == 2u) {
             pa = (l2_desc & 0xFFFFF000u) | (va & 0xFFFu);
+            cacheable_4k = true;
             return true;
         }
         if (l2_type == 3u) {
@@ -177,9 +196,31 @@ bool MemoryBus::translate(uint32_t va, uint32_t& pa, bool /*is_write*/, uint32_t
     return false;
 }
 
-uint32_t MemoryBus::read32(uint32_t va, uint32_t pc) {
+bool MemoryBus::translate(uint32_t va, uint32_t& pa, bool is_write, uint32_t pc) {
+    bool dummy = false;
+    return translate_internal(va, pa, is_write, pc, dummy);
+}
+
+bool MemoryBus::translate_with_tlb(uint32_t va, uint32_t& pa, bool is_write, uint32_t pc) {
+    bool cacheable_4k = false;
+    if (!translate_internal(va, pa, is_write, pc, cacheable_4k)) {
+        return false;
+    }
+    if (cacheable_4k) {
+        uint32_t pa_page = pa & ~0xFFFu;
+        if (!is_mmio(pa_page)) {
+            if (uint8_t* hp = ptr_for_phys(pa_page, 4096u)) {
+                uint32_t page = va >> 12;
+                tlb_[page & kTlbMask] = {page, hp};
+            }
+        }
+    }
+    return true;
+}
+
+uint32_t MemoryBus::read32_slow(uint32_t va, uint32_t pc) {
     uint32_t pa = 0;
-    if (!translate(va, pa, false, pc)) {
+    if (!translate_with_tlb(va, pa, false, pc)) {
         return 0;
     }
     uint32_t aligned_pa = pa & ~3u;
@@ -197,9 +238,9 @@ uint32_t MemoryBus::read32(uint32_t va, uint32_t pc) {
     return out;
 }
 
-uint16_t MemoryBus::read16(uint32_t va, uint32_t pc) {
+uint16_t MemoryBus::read16_slow(uint32_t va, uint32_t pc) {
     uint32_t pa = 0;
-    if (!translate(va, pa, false, pc)) {
+    if (!translate_with_tlb(va, pa, false, pc)) {
         return 0;
     }
     uint32_t aligned_pa = pa & ~1u;
@@ -217,9 +258,9 @@ uint16_t MemoryBus::read16(uint32_t va, uint32_t pc) {
     return static_cast<uint16_t>(p[0] | (p[1] << 8));
 }
 
-uint8_t MemoryBus::read8(uint32_t va, uint32_t pc) {
+uint8_t MemoryBus::read8_slow(uint32_t va, uint32_t pc) {
     uint32_t pa = 0;
-    if (!translate(va, pa, false, pc)) {
+    if (!translate_with_tlb(va, pa, false, pc)) {
         return 0;
     }
     if (is_mmio(pa)) {
@@ -236,9 +277,9 @@ uint8_t MemoryBus::read8(uint32_t va, uint32_t pc) {
     return *p;
 }
 
-void MemoryBus::write32(uint32_t va, uint32_t val, uint32_t pc) {
+void MemoryBus::write32_slow(uint32_t va, uint32_t val, uint32_t pc) {
     uint32_t pa = 0;
-    if (!translate(va, pa, true, pc)) {
+    if (!translate_with_tlb(va, pa, true, pc)) {
         return;
     }
     uint32_t aligned_pa = pa & ~3u;
@@ -255,9 +296,9 @@ void MemoryBus::write32(uint32_t va, uint32_t val, uint32_t pc) {
     }
 }
 
-void MemoryBus::write16(uint32_t va, uint16_t val, uint32_t pc) {
+void MemoryBus::write16_slow(uint32_t va, uint16_t val, uint32_t pc) {
     uint32_t pa = 0;
-    if (!translate(va, pa, true, pc)) {
+    if (!translate_with_tlb(va, pa, true, pc)) {
         return;
     }
     uint32_t aligned_pa = pa & ~1u;
@@ -278,9 +319,9 @@ void MemoryBus::write16(uint32_t va, uint16_t val, uint32_t pc) {
     p[1] = static_cast<uint8_t>((val >> 8) & 0xFFu);
 }
 
-void MemoryBus::write8(uint32_t va, uint8_t val, uint32_t pc) {
+void MemoryBus::write8_slow(uint32_t va, uint8_t val, uint32_t pc) {
     uint32_t pa = 0;
-    if (!translate(va, pa, true, pc)) {
+    if (!translate_with_tlb(va, pa, true, pc)) {
         return;
     }
     if (is_mmio(pa)) {
@@ -308,4 +349,123 @@ std::string MemoryBus::read_cstring(uint32_t va, uint32_t max_len, uint32_t pc) 
         out.push_back(static_cast<char>(ch));
     }
     return out;
+}
+
+void MemoryBus::write_bytes(uint32_t dst_va, const uint8_t* src, uint32_t len, uint32_t pc) {
+    uint32_t done = 0;
+    while (done < len) {
+        uint32_t va = dst_va + done;
+        uint32_t page = va >> 12;
+        uint32_t off = va & 0xFFFu;
+        uint32_t chunk = std::min<uint32_t>(len - done, 4096u - off);
+        const TlbEntry& e = tlb_[page & kTlbMask];
+        if (e.tag == page) {
+            std::memcpy(e.host_page + off, src + done, chunk);
+            done += chunk;
+            continue;
+        }
+        write8_slow(va, src[done], pc);
+        done++;
+    }
+}
+
+void MemoryBus::read_bytes(uint32_t src_va, uint8_t* dst, uint32_t len, uint32_t pc) {
+    uint32_t done = 0;
+    while (done < len) {
+        uint32_t va = src_va + done;
+        uint32_t page = va >> 12;
+        uint32_t off = va & 0xFFFu;
+        uint32_t chunk = std::min<uint32_t>(len - done, 4096u - off);
+        const TlbEntry& e = tlb_[page & kTlbMask];
+        if (e.tag == page) {
+            std::memcpy(dst + done, e.host_page + off, chunk);
+            done += chunk;
+            continue;
+        }
+        dst[done] = read8_slow(va, pc);
+        done++;
+    }
+}
+
+void MemoryBus::fill_bytes(uint32_t dst_va, uint8_t val, uint32_t len, uint32_t pc) {
+    uint32_t done = 0;
+    while (done < len) {
+        uint32_t va = dst_va + done;
+        uint32_t page = va >> 12;
+        uint32_t off = va & 0xFFFu;
+        uint32_t chunk = std::min<uint32_t>(len - done, 4096u - off);
+        const TlbEntry& e = tlb_[page & kTlbMask];
+        if (e.tag == page) {
+            std::memset(e.host_page + off, val, chunk);
+            done += chunk;
+            continue;
+        }
+        write8_slow(va, val, pc);
+        done++;
+    }
+}
+
+void MemoryBus::copy_bytes(uint32_t dst_va, uint32_t src_va, uint32_t len, uint32_t pc) {
+    if (len == 0 || dst_va == src_va) return;
+    if (dst_va > src_va && dst_va < src_va + len) {
+        // Overlapping backward copy (memmove semantics)
+        std::vector<uint8_t> tmp(len);
+        read_bytes(src_va, tmp.data(), len, pc);
+        write_bytes(dst_va, tmp.data(), len, pc);
+        return;
+    }
+    uint32_t done = 0;
+    while (done < len) {
+        uint32_t dva = dst_va + done;
+        uint32_t sva = src_va + done;
+        uint32_t dpage = dva >> 12;
+        uint32_t spage = sva >> 12;
+        uint32_t doff = dva & 0xFFFu;
+        uint32_t soff = sva & 0xFFFu;
+        uint32_t chunk = std::min<uint32_t>(len - done, std::min<uint32_t>(4096u - doff, 4096u - soff));
+        const TlbEntry& de = tlb_[dpage & kTlbMask];
+        const TlbEntry& se = tlb_[spage & kTlbMask];
+        if (de.tag == dpage && se.tag == spage) {
+            std::memcpy(de.host_page + doff, se.host_page + soff, chunk);
+            done += chunk;
+            continue;
+        }
+        write8(dva, read8(sva, pc), pc);
+        done++;
+    }
+}
+
+int32_t MemoryBus::compare_bytes(uint32_t a_va, uint32_t b_va, uint32_t len, uint32_t pc) {
+    uint32_t done = 0;
+    while (done < len) {
+        uint32_t ava = a_va + done;
+        uint32_t bva = b_va + done;
+        uint32_t apage = ava >> 12;
+        uint32_t bpage = bva >> 12;
+        uint32_t aoff = ava & 0xFFFu;
+        uint32_t boff = bva & 0xFFFu;
+        uint32_t chunk = std::min<uint32_t>(len - done, std::min<uint32_t>(4096u - aoff, 4096u - boff));
+        const TlbEntry& ae = tlb_[apage & kTlbMask];
+        const TlbEntry& be = tlb_[bpage & kTlbMask];
+        if (ae.tag == apage && be.tag == bpage) {
+            const uint8_t* pa = ae.host_page + aoff;
+            const uint8_t* pb = be.host_page + boff;
+            if (std::memcmp(pa, pb, chunk) == 0) {
+                done += chunk;
+                continue;
+            }
+            for (uint32_t i = 0; i < chunk; ++i) {
+                if (pa[i] != pb[i]) {
+                    return static_cast<int32_t>(pa[i]) - static_cast<int32_t>(pb[i]);
+                }
+            }
+        }
+        uint8_t ba = read8(ava, pc);
+        uint8_t bb = read8(bva, pc);
+        if (ba != bb) {
+            return static_cast<int32_t>(ba) - static_cast<int32_t>(bb);
+        }
+        done++;
+    }
+    return 0;
 }

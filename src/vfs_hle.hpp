@@ -22,6 +22,7 @@ public:
     void install(ArmCpu& cpu);
     bool read_bytes_from_fd(uint32_t fd, uint32_t max_len, std::vector<uint8_t>& out);
     uint64_t current_fd_pos(uint32_t fd) const;
+    std::wstring get_fd_path(uint32_t fd) const;
     const std::wstring& last_opened_avi_path() const { return last_opened_avi_path_; }
 
 private:

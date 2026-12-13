@@ -5,8 +5,8 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <functional>
-#include <unordered_map>
 
 enum class ArmMode : uint32_t {
     USR = 0x10,
@@ -28,6 +28,8 @@ public:
     void add_hook(uint32_t addr, HookFn fn);
 
     bool step();
+    uint32_t run_steps(uint32_t max_count);
+    void break_batch() { stop_batch_ = true; }
     void raise_irq();
     void raise_swi();
     void raise_undef();
@@ -122,7 +124,18 @@ private:
     uint32_t cp15_fcse_ = 0;
     uint32_t cp15_ctx_ = 0;
 
-    std::unordered_map<uint32_t, HookFn> hooks_;
+    static constexpr uint32_t kHookTableSize = 512u;
+    static constexpr uint32_t kHookTableMask = kHookTableSize - 1u;
+    struct HookSlot {
+        uint32_t addr = 0xFFFFFFFFu;
+        HookFn* fn = nullptr;
+    };
+    std::deque<HookFn> hook_storage_;
+    std::array<HookSlot, kHookTableSize> hook_slots_{};
+    std::array<uint64_t, 64> hook_sdram_pages_{};
+    bool has_other_hooks_ = false;
+    bool stop_batch_ = false;
+    bool dispatch_hook(uint32_t cur_pc);
     uint32_t recent_pcs_[32]{};
     uint32_t recent_pc_pos_ = 0;
     uint64_t steps_ = 0;

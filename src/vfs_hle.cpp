@@ -155,8 +155,8 @@ uint32_t VfsHle::handle_read(ArmCpu& cpu, uint32_t fd, uint32_t dst_va, uint32_t
 
     std::vector<uint8_t> buf(count);
     size_t nr = std::fread(buf.data(), 1, count, it->second.fp);
-    for (size_t i = 0; i < nr; ++i) {
-        cpu.mem().write8(dst_va + static_cast<uint32_t>(i), buf[i], cpu.pc());
+    if (nr > 0) {
+        cpu.mem().write_bytes(dst_va, buf.data(), static_cast<uint32_t>(nr), cpu.pc());
     }
     if (trace_) {
         std::printf("[VFS READ] fd=%u dst=0x%08x req=%u -> %zu\n",
@@ -173,9 +173,7 @@ uint32_t VfsHle::handle_write(ArmCpu& cpu, uint32_t fd, uint32_t src_va, uint32_
     if (count == 0u) return 0u;
 
     std::vector<uint8_t> buf(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        buf[i] = cpu.mem().read8(src_va + i, cpu.pc());
-    }
+    cpu.mem().read_bytes(src_va, buf.data(), count, cpu.pc());
     size_t nw = std::fwrite(buf.data(), 1, count, it->second.fp);
     if (trace_) {
         std::printf("[VFS WRITE] fd=%u src=0x%08x req=%u -> %zu\n",
@@ -278,6 +276,14 @@ uint64_t VfsHle::current_fd_pos(uint32_t fd) const {
     }
     int64_t pos = _ftelli64(it->second.fp);
     return (pos > 0) ? static_cast<uint64_t>(pos) : 0;
+}
+
+std::wstring VfsHle::get_fd_path(uint32_t fd) const {
+    auto it = open_files_.find(fd);
+    if (it == open_files_.end()) {
+        return {};
+    }
+    return it->second.host_path;
 }
 
 uint32_t VfsHle::handle_delete(const std::string& path) {

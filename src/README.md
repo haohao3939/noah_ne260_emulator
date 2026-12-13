@@ -1,4 +1,4 @@
-# Noah NE260 ARM926EJ-S Emulator (Milestone 1)
+# Noah NE260 ARM926EJ-S Emulator v1.0
 
 Self-contained C++20 ARM926EJ-S (ARMv5TE) emulator and UPG unpacker for the Noah NE260 (`A:/spring.bin`).
 
@@ -8,7 +8,7 @@ Requires `clang++` (C++20, tested with LLVM-MinGW 23.1.1):
 
 ```powershell
 clang++ -std=c++20 -O2 -Wall -Wextra -static emu/unpack_upg.cpp -o emu/unpack_upg.exe
-clang++ -std=c++20 -O2 -Wall -Wextra -static emu/main.cpp emu/arm_cpu.cpp emu/memory.cpp emu/mmio.cpp emu/display.cpp emu/vfs_hle.cpp emu/audio_hle.cpp emu/video_hle.cpp emu/logger.cpp -lgdi32 -luser32 -lwinmm -lole32 -lmfplat -lmfreadwrite -lmfuuid -o emu/ne260_emu.exe
+clang++ -std=c++20 -O3 -Wall -Wextra -static emu/main.cpp emu/arm_cpu.cpp emu/memory.cpp emu/mmio.cpp emu/display.cpp emu/vfs_hle.cpp emu/audio_hle.cpp emu/video_hle.cpp emu/fast_hle.cpp emu/logger.cpp -lgdi32 -luser32 -lwinmm -lole32 -lmfplat -lmfreadwrite -lmfuuid -o emu/ne260_emu.exe
 ```
 
 ## Usage

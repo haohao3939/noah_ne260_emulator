@@ -17,19 +17,13 @@ void MmioBus::register_write(uint32_t addr, WriteCallback cb) {
 }
 
 void MmioBus::set_irq_bit(uint32_t bit_mask) {
-    regs_[0x20000014] |= bit_mask;
+    irq_status_ |= bit_mask;
+    regs_[0x20000014] = irq_status_;
 }
 
 void MmioBus::clear_irq_bit(uint32_t bit_mask) {
-    regs_[0x20000014] &= ~bit_mask;
-}
-
-bool MmioBus::has_pending_irq() const {
-    auto it_s = regs_.find(0x20000014);
-    auto it_m = regs_.find(0x20000018);
-    uint32_t status = (it_s != regs_.end()) ? it_s->second : 0;
-    uint32_t mask = (it_m != regs_.end()) ? it_m->second : 0;
-    return (status & ~mask) != 0;
+    irq_status_ &= ~bit_mask;
+    regs_[0x20000014] = irq_status_;
 }
 
 uint32_t MmioBus::read32(uint32_t addr, uint32_t pc) {
@@ -79,8 +73,14 @@ uint32_t MmioBus::read32(uint32_t addr, uint32_t pc) {
 
 void MmioBus::write32(uint32_t addr, uint32_t val, uint32_t pc) {
     regs_[addr] = val;
-    if (addr == 0x20000014u && (val & 0x00070000u) == 0u) {
-        regs_[0x20000014u] &= ~0x00000200u;
+    if (addr == 0x20000014u) {
+        if ((val & 0x00070000u) == 0u) {
+            val &= ~0x00000200u;
+            regs_[0x20000014u] = val;
+        }
+        irq_status_ = val;
+    } else if (addr == 0x20000018u) {
+        irq_mask_ = val;
     }
     auto& st = stats_[addr];
     st.writes++;

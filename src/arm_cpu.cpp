@@ -2,6 +2,7 @@
 
 #include <bit>
 #include <cstdio>
+#include <cstring>
 
 static inline uint32_t rotr32(uint32_t v, uint32_t n) {
     n &= 31u;
@@ -48,7 +49,35 @@ void ArmCpu::reset(uint32_t entry_pc) {
 }
 
 void ArmCpu::add_hook(uint32_t addr, HookFn fn) {
-    hooks_[addr] = std::move(fn);
+    uint32_t idx = (((addr >> 1) * 2654435761u) >> 23) & kHookTableMask;
+    while (hook_slots_[idx].fn != nullptr) {
+        if (hook_slots_[idx].addr == addr) {
+            *hook_slots_[idx].fn = std::move(fn);
+            return;
+        }
+        idx = (idx + 1u) & kHookTableMask;
+    }
+    hook_storage_.push_back(std::move(fn));
+    hook_slots_[idx] = {addr, &hook_storage_.back()};
+
+    uint32_t off = addr - 0x30000000u;
+    if (off < 0x01000000u) {
+        uint32_t page = off >> 12;
+        hook_sdram_pages_[page >> 6] |= (1ull << (page & 63u));
+    } else {
+        has_other_hooks_ = true;
+    }
+}
+
+bool ArmCpu::dispatch_hook(uint32_t cur_pc) {
+    uint32_t idx = (((cur_pc >> 1) * 2654435761u) >> 23) & kHookTableMask;
+    while (hook_slots_[idx].fn != nullptr) {
+        if (hook_slots_[idx].addr == cur_pc) {
+            return (*hook_slots_[idx].fn)(*this);
+        }
+        idx = (idx + 1u) & kHookTableMask;
+    }
+    return false;
 }
 
 bool ArmCpu::cond_passed(uint32_t cond) const {
@@ -217,9 +246,18 @@ bool ArmCpu::step() {
 
     uint32_t cur_pc = r_[15];
     recent_pcs_[recent_pc_pos_++ & 31u] = cur_pc;
-    auto hook_it = hooks_.find(cur_pc);
-    if (hook_it != hooks_.end()) {
-        if (hook_it->second(*this)) {
+
+    uint32_t off = cur_pc - 0x30000000u;
+    if (off < 0x01000000u) {
+        uint32_t page = off >> 12;
+        if (__builtin_expect((hook_sdram_pages_[page >> 6] >> (page & 63u)) & 1ull, 0)) {
+            if (dispatch_hook(cur_pc)) {
+                steps_++;
+                return !halted_;
+            }
+        }
+    } else if (__builtin_expect(has_other_hooks_, 0)) {
+        if (dispatch_hook(cur_pc)) {
             steps_++;
             return !halted_;
         }
@@ -227,7 +265,7 @@ bool ArmCpu::step() {
 
     if (cpsr_ & FLAG_T) {
         uint16_t insn = mem_.read16(cur_pc, cur_pc);
-        if (mem_.had_fault()) {
+        if (__builtin_expect(mem_.had_fault(), 0)) {
             halted_ = true;
             halt_reason_ = "Instruction fetch fault (Thumb)";
             return false;
@@ -236,7 +274,7 @@ bool ArmCpu::step() {
         exec_thumb(insn, cur_pc);
     } else {
         uint32_t insn = mem_.read32(cur_pc, cur_pc);
-        if (mem_.had_fault()) {
+        if (__builtin_expect(mem_.had_fault(), 0)) {
             halted_ = true;
             halt_reason_ = "Instruction fetch fault (ARM)";
             return false;
@@ -247,6 +285,79 @@ bool ArmCpu::step() {
 
     steps_++;
     return !halted_;
+}
+
+uint32_t ArmCpu::run_steps(uint32_t max_count) {
+    stop_batch_ = false;
+    const bool start_mmu = mem_.mmu_enabled();
+    uint32_t executed = 0;
+    uint32_t code_tag = 0xFFFFFFFFu;
+    uint32_t code_gen = 0;
+    const uint8_t* code_page = nullptr;
+
+    while (executed < max_count && !halted_ && !stop_batch_) {
+        uint32_t cur_pc = r_[15];
+        recent_pcs_[recent_pc_pos_++ & 31u] = cur_pc;
+
+        uint32_t off = cur_pc - 0x30000000u;
+        if (off < 0x01000000u) {
+            uint32_t page = off >> 12;
+            if (__builtin_expect((hook_sdram_pages_[page >> 6] >> (page & 63u)) & 1ull, 0)) {
+                if (dispatch_hook(cur_pc)) {
+                    steps_++;
+                    executed++;
+                    if (mem_.mmu_enabled() != start_mmu) break;
+                    continue;
+                }
+            }
+        } else if (__builtin_expect(has_other_hooks_, 0)) {
+            if (dispatch_hook(cur_pc)) {
+                steps_++;
+                executed++;
+                if (mem_.mmu_enabled() != start_mmu) break;
+                continue;
+            }
+        }
+
+        if (cpsr_ & FLAG_T) {
+            uint16_t insn = mem_.read16(cur_pc, cur_pc);
+            if (__builtin_expect(mem_.had_fault(), 0)) {
+                halted_ = true;
+                halt_reason_ = "Instruction fetch fault (Thumb)";
+                break;
+            }
+            r_[15] = cur_pc + 2u;
+            exec_thumb(insn, cur_pc);
+        } else {
+            uint32_t page = cur_pc >> 12;
+            uint32_t insn;
+            if (page == code_tag && mem_.tlb_gen() == code_gen) {
+                std::memcpy(&insn, code_page + (cur_pc & 0xFFCu), 4);
+            } else {
+                insn = mem_.read32(cur_pc, cur_pc);
+                if (__builtin_expect(mem_.had_fault(), 0)) {
+                    halted_ = true;
+                    halt_reason_ = "Instruction fetch fault (ARM)";
+                    break;
+                }
+                code_page = mem_.fast_page_ptr(page);
+                if (code_page) {
+                    code_tag = page;
+                    code_gen = mem_.tlb_gen();
+                }
+            }
+            r_[15] = cur_pc + 4u;
+            exec_arm(insn, cur_pc);
+        }
+
+        steps_++;
+        executed++;
+        if (__builtin_expect(mem_.mmu_enabled() != start_mmu, 0)) {
+            break;
+        }
+    }
+
+    return executed;
 }
 
 uint32_t ArmCpu::arm_read_reg(uint32_t idx, uint32_t cur_pc, bool pc_plus_12) const {
@@ -295,6 +406,12 @@ void ArmCpu::sbc_flags(uint32_t a, uint32_t b, uint32_t cin, uint32_t res) {
 
 uint32_t ArmCpu::eval_shifter_operand(uint32_t insn, uint32_t cur_pc, bool& carry_out) {
     carry_out = (cpsr_ & FLAG_C) != 0;
+    if ((insn & 0x02000F00u) == 0x02000000u) {
+        return insn & 0xFFu;
+    }
+    if ((insn & 0x02000FF0u) == 0u) {
+        return arm_read_reg(insn & 0xFu, cur_pc);
+    }
     if (insn & (1u << 25)) {
         uint32_t imm8 = insn & 0xFFu;
         uint32_t rot = ((insn >> 8) & 0xFu) * 2u;
@@ -399,28 +516,34 @@ uint32_t ArmCpu::eval_shifter_operand(uint32_t insn, uint32_t cur_pc, bool& carr
 
 void ArmCpu::exec_arm(uint32_t insn, uint32_t cur_pc) {
     uint32_t cond = insn >> 28;
-    // Unconditional BLX imm (0xFAxxxxxx / 0xFBxxxxxx)
-    if (cond == 0xFu) {
-        if ((insn & 0x0E000000u) == 0x0A000000u) {
-            int32_t off = sign_extend(insn & 0x00FFFFFFu, 24) << 2;
-            uint32_t h = ((insn >> 24) & 1u) << 1;
-            r_[14] = cur_pc + 4u;
-            cpsr_ |= FLAG_T;
-            r_[15] = static_cast<uint32_t>(static_cast<int32_t>(cur_pc + 8u) + off + static_cast<int32_t>(h));
+    if (__builtin_expect(cond != 0xEu, 0)) {
+        // Unconditional BLX imm (0xFAxxxxxx / 0xFBxxxxxx)
+        if (cond == 0xFu) {
+            if ((insn & 0x0E000000u) == 0x0A000000u) {
+                int32_t off = sign_extend(insn & 0x00FFFFFFu, 24) << 2;
+                uint32_t h = ((insn >> 24) & 1u) << 1;
+                r_[14] = cur_pc + 4u;
+                cpsr_ |= FLAG_T;
+                r_[15] = static_cast<uint32_t>(static_cast<int32_t>(cur_pc + 8u) + off + static_cast<int32_t>(h));
+                return;
+            }
+            // PLD or other unconditional hint -> NOP
             return;
         }
-        // PLD or other unconditional hint -> NOP
-        return;
-    }
 
-    if (!cond_passed(cond)) {
-        return;
+        if (!cond_passed(cond)) {
+            return;
+        }
     }
 
     uint32_t bits27_25 = (insn >> 25) & 7u;
 
     switch (bits27_25) {
         case 0: {
+            if (__builtin_expect((insn & 0x90u) != 0x90u && (insn & 0x01900000u) != 0x01000000u, 1)) {
+                exec_data_proc(insn, cur_pc);
+                return;
+            }
             // Data processing / Misc / Multiply / Halfword
             if ((insn & 0x0FFFFFF0u) == 0x012FFF10u) {
                 // BX Rm
@@ -538,7 +661,7 @@ void ArmCpu::exec_data_proc(uint32_t insn, uint32_t cur_pc) {
     uint32_t rd_idx = (insn >> 12) & 0xFu;
 
     // Handle MRS / MSR (when S == 0 and opcode in {8,9,10,11} and bit 25==0 or MSR imm)
-    if (!S && (opcode >= 8 && opcode <= 11)) {
+    if (__builtin_expect(!S && (opcode >= 8 && opcode <= 11), 0)) {
         if ((insn & 0x0FBF0FFFu) == 0x010F0000u) {
             // MRS Rd, CPSR/SPSR
             r_[rd_idx] = (insn & (1u << 22)) ? get_spsr() : cpsr_;
@@ -1000,8 +1123,11 @@ void ArmCpu::exec_coproc(uint32_t insn, uint32_t cur_pc) {
             case 5: cp15_fsr_ = val; break;
             case 6: cp15_far_ = val; break;
             case 7:
+                // Cache / WFI ops -> no-op
+                break;
             case 8:
-                // Cache / TLB / WFI ops -> no-op
+                // CP15 TLB invalidate
+                mem_.flush_tlb();
                 break;
             case 13:
                 if (opc2 == 0) cp15_fcse_ = val;

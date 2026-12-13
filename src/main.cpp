@@ -5,6 +5,7 @@
 #include "arm_cpu.hpp"
 #include "audio_hle.hpp"
 #include "display.hpp"
+#include "fast_hle.hpp"
 #include "logger.hpp"
 #include "memory.hpp"
 #include "mmio.hpp"
@@ -75,6 +76,8 @@ int main(int argc, char* argv[]) {
     bool enable_log = true;
     bool has_inject_touch = false;
     int32_t inject_tx = 0, inject_ty = 0;
+    bool has_inject_board = false;
+    int32_t inject_bx = 0, inject_by = 0;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -102,6 +105,9 @@ int main(int argc, char* argv[]) {
         } else if (arg == "--inject-touch" && i + 1 < argc) {
             std::sscanf(argv[++i], "%d,%d", &inject_tx, &inject_ty);
             has_inject_touch = true;
+        } else if (arg == "--inject-board" && i + 1 < argc) {
+            std::sscanf(argv[++i], "%d,%d", &inject_bx, &inject_by);
+            has_inject_board = true;
         } else if (arg == "--drive-a" && i + 1 < argc) {
             drive_a = utf8_to_wide(argv[++i]);
         } else if (arg == "--drive-b" && i + 1 < argc) {
@@ -324,6 +330,7 @@ int main(int argc, char* argv[]) {
             std::printf("[NULL CALL] pc=0x00000000 from lr=0x%08x sp=0x%08x r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x\n",
                         c.reg(14), c.reg(13), c.reg(0), c.reg(1), c.reg(2), c.reg(3));
             null_call_hit = true;
+            c.break_batch();
             return true;
         }
         return false;
@@ -388,6 +395,7 @@ int main(int argc, char* argv[]) {
 
     VideoHle video;
     video.install(cpu, vfs, audio, display);
+    install_fast_hle(cpu);
 
     // Bypass resistive touch calibration blocking loop (0x3005e0c8 -> 0x3005e644 sets calibrated=1 & returns 1)
     cpu.add_hook(0x3005e0c8u, [](ArmCpu& c) -> bool {
@@ -417,17 +425,24 @@ int main(int argc, char* argv[]) {
     bool in_input_inject = false;
     bool boot_cartoon_deferred = false;
     bool boot_cartoon_stopping = false;
+    bool in_boot_power_on = false;
+    bool swallow_boot_skip_touch = false;
     SavedRegs saved_exit_regs{};
     bool in_exit_cleanup = false;
     const bool play_full_boot_anim = !headless || boot_anim_test;
     uint64_t inject_down_step = 0;
     int inject_stage = 0; // 0=waiting for frame>=5, 1=down sent, 2=up sent
+    uint64_t inject_board_down_step = 0;
+    int inject_board_stage = 0;
     int64_t next_t1_qpc = 0;
     int64_t next_t2_qpc = 0;
     uint32_t idle_vme_loops = 0;
 
     // Defer BootCartoon_Stop (0x30000f20) when called from initinit_power_on (lr=0x300032dc) so all 8 frames play
     cpu.add_hook(0x30000f20u, [&](ArmCpu& c) -> bool {
+        if (c.reg(14) == 0x300032dcu) {
+            in_boot_power_on = true;
+        }
         if (play_full_boot_anim && !boot_cartoon_stopping && c.reg(14) == 0x300032dcu) {
             uint8_t active = c.mem().read8(0x30d96ff2u, c.pc());
             uint8_t count = c.mem().read8(0x30d96ff1u, c.pc());
@@ -459,6 +474,7 @@ int main(int argc, char* argv[]) {
         if (in_exit_cleanup) {
             in_exit_cleanup = false;
             boot_cartoon_stopping = false;
+            in_boot_power_on = false;
             c.set_reg(0, saved_exit_regs.r0);
             c.set_reg(1, saved_exit_regs.r1);
             c.set_reg(2, saved_exit_regs.r2);
@@ -476,6 +492,7 @@ int main(int argc, char* argv[]) {
             c.set_reg(15, 0x30000f20u);
             return true;
         }
+        in_boot_power_on = false;
         return false;
     });
 
@@ -528,6 +545,16 @@ int main(int argc, char* argv[]) {
                 display.push_event({InputEvent::Kind::Touch, 0, inject_tx, inject_ty});
             }
         }
+        if (has_inject_board) {
+            if (inject_board_stage == 0 && display.frame_count() >= 5) {
+                if (inject_board_down_step == 0) {
+                    inject_board_down_step = c.steps() + 500000;
+                } else if (c.steps() >= inject_board_down_step) {
+                    inject_board_stage = 2;
+                    display.push_event({InputEvent::Kind::Board, 1, inject_bx, inject_by});
+                }
+            }
+        }
 
         InputEvent ev;
         if (!display.pop_event(ev)) {
@@ -537,6 +564,7 @@ int main(int argc, char* argv[]) {
                     idle_vme_loops = 0;
                     if (!display.pump_events()) {
                         gui_closed = true;
+                        c.break_batch();
                         return false;
                     }
                     LARGE_INTEGER now_qpc{};
@@ -557,6 +585,40 @@ int main(int argc, char* argv[]) {
             return false;
         }
         idle_vme_loops = 0;
+
+        if (ev.kind == InputEvent::Kind::Touch) {
+            if (swallow_boot_skip_touch) {
+                if (ev.type == 2u) {
+                    return false;
+                }
+                if (ev.type == 0u) {
+                    swallow_boot_skip_touch = false;
+                    return false;
+                }
+                swallow_boot_skip_touch = false;
+            }
+            if (ev.type == 1u && (boot_cartoon_deferred || in_boot_power_on)) {
+                uint8_t count = c.mem().read8(0x30d96ff1u, c.pc());
+                std::printf("[BOOT] Touch detected at frame %u/8 -> skipping boot animation\n", count);
+                audio.stop();
+                c.mem().write8(0x3032f0dcu, 0u, c.pc());
+                c.mem().write8(0x3032f0e4u, 0u, c.pc());
+                c.mem().write8(0x3032f0e5u, 0u, c.pc());
+                c.mem().write8(0x3032f0e3u, 1u, c.pc());
+                c.mem().write8(0x30328b54u, 1u, c.pc());
+                swallow_boot_skip_touch = true;
+                if (boot_cartoon_deferred) {
+                    boot_cartoon_deferred = false;
+                    boot_cartoon_stopping = true;
+                    saved_regs = {c.reg(0), c.reg(1), c.reg(2), c.reg(3), c.reg(12), c.reg(14)};
+                    in_input_inject = true;
+                    c.set_reg(14, 0x30065614u);
+                    c.set_reg(15, 0x30000f20u);
+                    return true;
+                }
+                return false;
+            }
+        }
 
         saved_regs = {c.reg(0), c.reg(1), c.reg(2), c.reg(3), c.reg(12), c.reg(14)};
         in_input_inject = true;
@@ -625,7 +687,7 @@ int main(int argc, char* argv[]) {
 
     bool prev_mmu = false;
     uint64_t timer_tick_idx = 0;
-    for (uint64_t step = 0; max_steps == 0 || step < max_steps; ++step) {
+    for (uint64_t step = 0; max_steps == 0 || step < max_steps; ) {
         if (step < trace_pc_count) {
             std::printf("[TRACE] step=%llu pc=0x%08x\n",
                         static_cast<unsigned long long>(step), cpu.pc());
@@ -666,7 +728,29 @@ int main(int argc, char* argv[]) {
             }
         }
 
-        if (!cpu.step() || null_call_hit || gui_closed) {
+        uint32_t ran = 0;
+        if (step < trace_pc_count) {
+            if (cpu.step()) ran = 1u;
+        } else {
+            uint64_t batch = 4096u;
+            if (max_steps > 0) {
+                batch = std::min<uint64_t>(batch, max_steps - step);
+            }
+            if (!headless) {
+                batch = std::min<uint64_t>(batch, 4096u - (step & 0xFFFu));
+            }
+            if (timer_irq_interval > 0 && mem.mmu_enabled()) {
+                if (headless || display.frame_count() < 1) {
+                    batch = std::min<uint64_t>(batch, timer_irq_interval - (cpu.steps() % timer_irq_interval));
+                } else {
+                    batch = std::min<uint64_t>(batch, 1024u - (cpu.steps() & 0x3FFu));
+                }
+            }
+            ran = cpu.run_steps(static_cast<uint32_t>(std::max<uint64_t>(1u, batch)));
+        }
+        step += ran;
+
+        if (cpu.halted() || null_call_hit || gui_closed) {
             if (!null_call_hit && !gui_closed) {
                 std::printf("[HALT] at step=%llu: %s\n",
                             static_cast<unsigned long long>(cpu.steps()),

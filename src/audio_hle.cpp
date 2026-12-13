@@ -1,6 +1,10 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <propvarutil.h>
 
 #include "audio_hle.hpp"
 #include "arm_cpu.hpp"
@@ -9,7 +13,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
+#include <deque>
 #include <filesystem>
 #include <vector>
 
@@ -45,19 +51,53 @@ const wchar_t* detect_extension(const std::vector<uint8_t>& data, uint8_t media_
     return L".mp3";
 }
 
+std::string wide_to_utf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
+
 } // namespace
 
 AudioHle::~AudioHle() {
     stop();
+    stop_audio_thread();
+}
+
+void AudioHle::start_audio_thread() {
+    if (!enabled_ || audio_thread_.joinable()) {
+        return;
+    }
+    thread_stop_.store(false);
+    audio_thread_ = std::thread(&AudioHle::audio_thread_main, this);
+}
+
+void AudioHle::stop_audio_thread() {
+    if (audio_thread_.joinable()) {
+        thread_stop_.store(true);
+        audio_thread_.join();
+    }
 }
 
 void AudioHle::stop() {
     stop_record();
-    if (playing_) {
+    if (using_mci_) {
         mciSendStringW(L"stop ne260_snd", nullptr, 0, nullptr);
         mciSendStringW(L"close ne260_snd", nullptr, 0, nullptr);
+        using_mci_ = false;
+    }
+    if (playing_) {
+        std::lock_guard<std::mutex> lk(audio_mtx_);
+        pending_stop_ = true;
+        pending_path_.clear();
+        pending_seek_ms_ = -1;
+        ++cmd_gen_;
         playing_ = false;
     }
+    track_ended_.store(false);
     is_fcmp3_ = false;
     video_streaming_ = false;
     video_paused_ = false;
@@ -70,6 +110,9 @@ void AudioHle::stop() {
 }
 
 void AudioHle::install(ArmCpu& cpu, VfsHle& vfs) {
+    if (enabled_) {
+        start_audio_thread();
+    }
     auto play_bytes = [this](const std::vector<uint8_t>& data, int16_t repeat,
                              uint8_t media_type, const char* src_tag) {
         size_t trim_offset = 0;
@@ -101,32 +144,49 @@ void AudioHle::install(ArmCpu& cpu, VfsHle& vfs) {
         }
         std::fwrite(data.data() + trim_offset, 1, data.size() - trim_offset, fp);
         std::fclose(fp);
-        current_temp_path_ = tmp_file.wstring();
 
-        std::wstring open_cmd = (std::wcscmp(ext, L".mp3") == 0)
-            ? (L"open \"" + current_temp_path_ + L"\" type mpegvideo alias ne260_snd")
-            : (L"open \"" + current_temp_path_ + L"\" alias ne260_snd");
-        MCIERROR err = mciSendStringW(open_cmd.c_str(), nullptr, 0, nullptr);
-        if (err != 0) {
-            wchar_t err_msg[256]{};
-            mciGetErrorStringW(err, err_msg, 256);
-            std::printf("[AUDIO WARN] MCI open error=%u (%ls)\n", static_cast<unsigned>(err), err_msg);
-            fs::remove(current_temp_path_, ec);
-            current_temp_path_.clear();
+        if (std::wcscmp(ext, L".mid") == 0) {
+            current_temp_path_ = tmp_file.wstring();
+            std::wstring open_cmd = L"open \"" + current_temp_path_ + L"\" alias ne260_snd";
+            MCIERROR err = mciSendStringW(open_cmd.c_str(), nullptr, 0, nullptr);
+            if (err != 0) {
+                wchar_t err_msg[256]{};
+                mciGetErrorStringW(err, err_msg, 256);
+                std::printf("[AUDIO WARN] MCI open error=%u (%ls)\n", static_cast<unsigned>(err), err_msg);
+                fs::remove(current_temp_path_, ec);
+                current_temp_path_.clear();
+                return;
+            }
+            const wchar_t* play_cmd = (repeat < 0) ? L"play ne260_snd repeat" : L"play ne260_snd";
+            mciSendStringW(L"set ne260_snd time format milliseconds", nullptr, 0, nullptr);
+            err = mciSendStringW(play_cmd, nullptr, 0, nullptr);
+            if (err != 0) {
+                wchar_t err_msg[256]{};
+                mciGetErrorStringW(err, err_msg, 256);
+                std::printf("[AUDIO WARN] MCI play error=%u (%ls)\n", static_cast<unsigned>(err), err_msg);
+                mciSendStringW(L"close ne260_snd", nullptr, 0, nullptr);
+                fs::remove(current_temp_path_, ec);
+                current_temp_path_.clear();
+                return;
+            }
+            using_mci_ = true;
+            playing_ = true;
+            last_poll_ms_ = GetTickCount64();
             return;
         }
-        const wchar_t* play_cmd = (repeat < 0) ? L"play ne260_snd repeat" : L"play ne260_snd";
-        mciSendStringW(L"set ne260_snd time format milliseconds", nullptr, 0, nullptr);
-        err = mciSendStringW(play_cmd, nullptr, 0, nullptr);
-        if (err != 0) {
-            wchar_t err_msg[256]{};
-            mciGetErrorStringW(err, err_msg, 256);
-            std::printf("[AUDIO WARN] MCI play error=%u (%ls)\n", static_cast<unsigned>(err), err_msg);
-            mciSendStringW(L"close ne260_snd", nullptr, 0, nullptr);
-            fs::remove(current_temp_path_, ec);
-            current_temp_path_.clear();
-            return;
+
+        start_audio_thread();
+        {
+            std::lock_guard<std::mutex> lk(audio_mtx_);
+            pending_path_ = tmp_file.wstring();
+            pending_is_temp_ = true;
+            pending_repeat_ = (repeat < 0);
+            pending_stop_ = false;
+            audio_paused_ = false;
+            pending_seek_ms_ = -1;
+            ++cmd_gen_;
         }
+        track_ended_.store(false);
         playing_ = true;
         last_poll_ms_ = GetTickCount64();
     };
@@ -160,18 +220,20 @@ void AudioHle::install(ArmCpu& cpu, VfsHle& vfs) {
             std::printf("[AUDIO] VideoAudioStart: size=%u, type=%u\n",
                         size, static_cast<unsigned>(media_type));
             if (enabled_ && !vfs.last_opened_avi_path().empty()) {
-                std::wstring open_cmd = L"open \"" + vfs.last_opened_avi_path() +
-                                        L"\" type mpegvideo alias ne260_snd";
-                if (mciSendStringW(open_cmd.c_str(), nullptr, 0, nullptr) == 0) {
-                    mciSendStringW(L"set ne260_snd time format milliseconds", nullptr, 0, nullptr);
-                    mciSendStringW(L"set ne260_snd video off", nullptr, 0, nullptr);
-                    if (mciSendStringW(L"play ne260_snd", nullptr, 0, nullptr) == 0) {
-                        playing_ = true;
-                        last_poll_ms_ = GetTickCount64();
-                    } else {
-                        mciSendStringW(L"close ne260_snd", nullptr, 0, nullptr);
-                    }
+                start_audio_thread();
+                {
+                    std::lock_guard<std::mutex> lk(audio_mtx_);
+                    pending_path_ = vfs.last_opened_avi_path();
+                    pending_is_temp_ = false;
+                    pending_repeat_ = false;
+                    pending_stop_ = false;
+                    audio_paused_ = false;
+                    pending_seek_ms_ = -1;
+                    ++cmd_gen_;
                 }
+                track_ended_.store(false);
+                playing_ = true;
+                last_poll_ms_ = GetTickCount64();
             }
             c.mem().write8(0x3032f0dcu, 1u, c.pc());
             c.mem().write8(0x3032f0e4u, media_type, c.pc());
@@ -179,6 +241,7 @@ void AudioHle::install(ArmCpu& cpu, VfsHle& vfs) {
             c.mem().write8(0x3032f0e3u, 0u, c.pc());
             c.mem().write32(0x3032f0f4u, 0u, c.pc());
             c.mem().write32(0x3032f0f8u, 0u, c.pc());
+            c.mem().write32(0x3032c13cu, 0u, c.pc());
             c.set_reg(0, 0u);
             c.return_from_call();
             return true;
@@ -252,12 +315,10 @@ void AudioHle::install(ArmCpu& cpu, VfsHle& vfs) {
         c.mem().write8(0x3032f0e4u, active ? media_type : 0u, c.pc());
         c.mem().write8(0x3032f0e5u, active ? 1u : 0u, c.pc());
         c.mem().write8(0x3032f0e3u, active ? 0u : 1u, c.pc());
-        if (!active) {
-            if (from_fcmp3) {
-                c.mem().write8(0x30328b54u, 1u, c.pc());
-            } else {
-                c.mem().write8(0x30328b58u, 1u, c.pc());
-            }
+        if (from_fcmp3) {
+            c.mem().write8(0x30328b54u, active ? 0u : 1u, c.pc());
+        } else {
+            c.mem().write8(0x30328b58u, active ? 0u : 1u, c.pc());
         }
         c.set_reg(0, 0u);
         c.return_from_call();
@@ -271,9 +332,47 @@ void AudioHle::install(ArmCpu& cpu, VfsHle& vfs) {
         int16_t repeat = static_cast<int16_t>(c.reg(2) & 0xFFFFu);
         uint8_t media_type = static_cast<uint8_t>(c.reg(3) & 0xFFu);
 
-        std::vector<uint8_t> data;
-        vfs.read_bytes_from_fd(fd, file_len, data);
-        play_bytes(data, repeat, media_type, "PlayFromFile");
+        std::wstring host_path = vfs.get_fd_path(fd);
+        uint64_t fd_pos = vfs.current_fd_pos(fd);
+        bool direct_stream = false;
+        if (enabled_ && !host_path.empty() && fd_pos == 0) {
+            std::wstring ext = fs::path(host_path).extension().wstring();
+            for (wchar_t& ch : ext) {
+                if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+            }
+            if (ext == L".mp3" || ext == L".wav" || ext == L".wma" ||
+                ext == L".aac" || ext == L".m4a" || ext == L".flac") {
+                direct_stream = true;
+            }
+        }
+
+        if (direct_stream) {
+            std::error_code ec;
+            std::wstring abs_path = fs::absolute(host_path, ec).wstring();
+            if (ec || abs_path.empty()) abs_path = host_path;
+            stop();
+            start_audio_thread();
+            {
+                std::lock_guard<std::mutex> lk(audio_mtx_);
+                pending_path_ = abs_path;
+                pending_is_temp_ = false;
+                pending_repeat_ = (repeat < 0);
+                pending_stop_ = false;
+                audio_paused_ = false;
+                pending_seek_ms_ = -1;
+                ++cmd_gen_;
+            }
+            track_ended_.store(false);
+            playing_ = true;
+            last_poll_ms_ = GetTickCount64();
+            std::printf("[AUDIO] PlayFromFile(direct): len=%u, type=%u, repeat=%d, path=%s\n",
+                        file_len, static_cast<unsigned>(media_type),
+                        static_cast<int>(repeat), wide_to_utf8(abs_path).c_str());
+        } else {
+            std::vector<uint8_t> data;
+            vfs.read_bytes_from_fd(fd, file_len, data);
+            play_bytes(data, repeat, media_type, "PlayFromFile");
+        }
 
         is_fcmp3_ = false;
         video_streaming_ = false;
@@ -285,9 +384,7 @@ void AudioHle::install(ArmCpu& cpu, VfsHle& vfs) {
         c.mem().write8(0x3032f0e4u, active ? media_type : 0u, c.pc());
         c.mem().write8(0x3032f0e5u, active ? 1u : 0u, c.pc());
         c.mem().write8(0x3032f0e3u, active ? 0u : 1u, c.pc());
-        if (!active) {
-            c.mem().write8(0x30328b58u, 1u, c.pc());
-        }
+        c.mem().write8(0x30328b58u, active ? 0u : 1u, c.pc());
         c.set_reg(0, 0u);
         c.return_from_call();
         return true;
@@ -376,7 +473,7 @@ void AudioHle::install(ArmCpu& cpu, VfsHle& vfs) {
 
     // 0x30270354: _AKSD_IsPlaying() -> 0 if stopped, else media_type (0x3032f0e4)
     cpu.add_hook(0x30270354u, [this](ArmCpu& c) -> bool {
-        uint32_t ret = (enabled_ && (playing_ || video_streaming_))
+        uint32_t ret = (enabled_ && playing_)
             ? c.mem().read8(0x3032f0e4u, c.pc())
             : 0u;
         c.set_reg(0, ret);
@@ -431,8 +528,11 @@ void AudioHle::install(ArmCpu& cpu, VfsHle& vfs) {
         } else if (playing_ || video_streaming_) {
             paused_elapsed_ms_ = static_cast<uint32_t>(GetTickCount64() - play_start_ms_);
             video_paused_ = true;
-            if (playing_) {
+            if (using_mci_) {
                 mciSendStringW(L"pause ne260_snd", nullptr, 0, nullptr);
+            } else if (playing_) {
+                std::lock_guard<std::mutex> lk(audio_mtx_);
+                audio_paused_ = true;
             }
         }
         c.set_reg(0, 0u);
@@ -451,8 +551,11 @@ void AudioHle::install(ArmCpu& cpu, VfsHle& vfs) {
         } else if (video_paused_) {
             play_start_ms_ = GetTickCount64() - paused_elapsed_ms_;
             video_paused_ = false;
-            if (playing_) {
+            if (using_mci_) {
                 mciSendStringW(L"resume ne260_snd", nullptr, 0, nullptr);
+            } else if (playing_) {
+                std::lock_guard<std::mutex> lk(audio_mtx_);
+                audio_paused_ = false;
             }
         }
         c.set_reg(0, 0u);
@@ -491,6 +594,42 @@ void AudioHle::install(ArmCpu& cpu, VfsHle& vfs) {
                 c.mem().write32(out_ms_va, total_ms, c.pc());
             }
             std::printf("[AUDIO] GetTotalTime(WAV): fd=%u len=%u -> %u ms\n", fd, file_len, total_ms);
+            c.set_reg(0, 0u);
+            c.return_from_call();
+            return true;
+        }
+        if (file_len > 0u) {
+            uint32_t total_ms = 0u;
+            std::wstring host_path = vfs.get_fd_path(fd);
+            if (!host_path.empty()) {
+                std::error_code ec;
+                std::wstring abs_path = fs::absolute(host_path, ec).wstring();
+                if (ec || abs_path.empty()) abs_path = host_path;
+                IMFSourceReader* reader = nullptr;
+                if (SUCCEEDED(MFCreateSourceReaderFromURL(abs_path.c_str(), nullptr, &reader)) && reader) {
+                    PROPVARIANT pv;
+                    PropVariantInit(&pv);
+                    if (SUCCEEDED(reader->GetPresentationAttribute(
+                            static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE),
+                            MF_PD_DURATION, &pv))) {
+                        if (pv.vt == VT_UI8 || pv.vt == VT_I8) {
+                            total_ms = static_cast<uint32_t>(pv.uhVal.QuadPart / 10000ULL);
+                        }
+                    }
+                    PropVariantClear(&pv);
+                    reader->Release();
+                }
+            }
+            if (total_ms == 0u) {
+                total_ms = static_cast<uint32_t>((static_cast<uint64_t>(file_len) * 1000ull) / 16000ull);
+            }
+            if (total_ms < 1000u) {
+                total_ms = 1000u;
+            }
+            if (out_ms_va != 0u) {
+                c.mem().write32(out_ms_va, total_ms, c.pc());
+            }
+            std::printf("[AUDIO] GetTotalTime(MF): fd=%u len=%u -> %u ms\n", fd, file_len, total_ms);
             c.set_reg(0, 0u);
             c.return_from_call();
             return true;
@@ -545,25 +684,75 @@ void AudioHle::install(ArmCpu& cpu, VfsHle& vfs) {
         c.return_from_call();
         return true;
     });
+
+    // 0x3006e0ec (inside AudioPlayer_Handle): when stopped (play_status == 1) or total_time == 0
+    // without explicit end flags, skip the cur_time >= total_time check (0 >= 0) so pressing Stop
+    // does not repeatedly invoke AudioPlayer_Switch -> "AudioPlayer_FetchNextFile exception 1".
+    cpu.add_hook(0x3006e0ecu, [](ArmCpu& c) -> bool {
+        uint32_t p_player = c.mem().read32(0x30328ce4u, c.pc());
+        if (p_player != 0u) {
+            uint32_t play_status = c.mem().read32(p_player + 0x80cu, c.pc());
+            uint32_t total_time = c.mem().read32(p_player + 0x824u, c.pc());
+            uint8_t end1 = c.mem().read8(p_player + 0x31c4u, c.pc());
+            uint8_t end2 = c.mem().read8(p_player + 0x31c5u, c.pc());
+            if (play_status == 1u || (total_time == 0u && !(end1 != 0u && end2 != 0u))) {
+                c.set_reg(15, 0x3006e158u);
+                return true;
+            }
+        }
+        return false;
+    });
+
+    // 0x3006db74 (inside AudioPlayer timer check): same guard against cur_time(0) >= total_time(0) while stopped.
+    cpu.add_hook(0x3006db74u, [](ArmCpu& c) -> bool {
+        uint32_t p_player = c.mem().read32(0x30328ce4u, c.pc());
+        if (p_player != 0u) {
+            uint32_t play_status = c.mem().read32(p_player + 0x80cu, c.pc());
+            uint32_t total_time = c.mem().read32(p_player + 0x824u, c.pc());
+            uint16_t end_pair = c.mem().read16(p_player + 0x31c4u, c.pc());
+            if (play_status == 1u || (total_time == 0u && end_pair != 0x0101u)) {
+                c.set_reg(15, 0x3006dbccu);
+                return true;
+            }
+        }
+        return false;
+    });
 }
 
 void AudioHle::poll(MemoryBus& mem) {
     if (!enabled_ || !playing_) {
         return;
     }
-    uint64_t now = GetTickCount64();
-    if (now - last_poll_ms_ < 100ull) {
-        return;
-    }
-    last_poll_ms_ = now;
 
-    wchar_t mode_buf[64]{};
-    MCIERROR err = mciSendStringW(L"status ne260_snd mode", mode_buf, 64, nullptr);
-    if (err != 0 || std::wcsstr(mode_buf, L"stopped") != nullptr) {
+    bool ended = false;
+    if (using_mci_) {
+        uint64_t now = GetTickCount64();
+        if (now - last_poll_ms_ < 100ull) {
+            return;
+        }
+        last_poll_ms_ = now;
+        wchar_t mode_buf[64]{};
+        MCIERROR err = mciSendStringW(L"status ne260_snd mode", mode_buf, 64, nullptr);
+        ended = (err != 0 || std::wcsstr(mode_buf, L"stopped") != nullptr);
+    } else {
+        ended = track_ended_.exchange(false);
+    }
+
+    if (ended) {
         if (video_streaming_) {
-            mciSendStringW(L"stop ne260_snd", nullptr, 0, nullptr);
-            mciSendStringW(L"close ne260_snd", nullptr, 0, nullptr);
+            if (using_mci_) {
+                mciSendStringW(L"stop ne260_snd", nullptr, 0, nullptr);
+                mciSendStringW(L"close ne260_snd", nullptr, 0, nullptr);
+                using_mci_ = false;
+            }
             playing_ = false;
+            video_streaming_ = false;
+            mem.write8(0x3032f0dcu, 0u, 0u);
+            mem.write8(0x3032f0e4u, 0u, 0u);
+            mem.write8(0x3032f0e5u, 0u, 0u);
+            mem.write8(0x3032f0e3u, 1u, 0u);
+            mem.write32(0x3032c13cu, 1u, 0u);
+            std::printf("[AUDIO] Video audio ended\n");
             return;
         }
         bool was_fcmp3 = is_fcmp3_ || (mem.read32(0x303280a8u, 0u) != 0);
@@ -576,6 +765,11 @@ void AudioHle::poll(MemoryBus& mem) {
             mem.write8(0x30328b54u, 1u, 0u);
         } else {
             mem.write8(0x30328b58u, 1u, 0u);
+            uint32_t p_player = mem.read32(0x30328ce4u, 0u);
+            if (p_player != 0u && mem.read32(p_player + 0x80cu, 0u) != 1u) {
+                mem.write8(p_player + 0x31c4u, 1u, 0u);
+                mem.write8(p_player + 0x31c5u, 1u, 0u);
+            }
         }
         std::printf("[AUDIO] Ended (fcmp3=%d)\n", was_fcmp3 ? 1 : 0);
     }
@@ -601,13 +795,18 @@ void AudioHle::seek_video_ms(uint32_t ms) {
     play_start_ms_ = GetTickCount64() - ms;
     paused_elapsed_ms_ = ms;
     if (enabled_ && playing_) {
-        wchar_t cmd[128]{};
-        if (video_paused_) {
-            std::swprintf(cmd, 128, L"seek ne260_snd to %u", ms);
+        if (using_mci_) {
+            wchar_t cmd[128]{};
+            if (video_paused_) {
+                std::swprintf(cmd, 128, L"seek ne260_snd to %u", ms);
+            } else {
+                std::swprintf(cmd, 128, L"play ne260_snd from %u", ms);
+            }
+            mciSendStringW(cmd, nullptr, 0, nullptr);
         } else {
-            std::swprintf(cmd, 128, L"play ne260_snd from %u", ms);
+            std::lock_guard<std::mutex> lk(audio_mtx_);
+            pending_seek_ms_ = static_cast<int64_t>(ms);
         }
-        mciSendStringW(cmd, nullptr, 0, nullptr);
     }
 }
 
@@ -723,4 +922,292 @@ bool AudioHle::dispatch_record_callback(ArmCpu& c) {
         }
     }
     return false;
+}
+
+void AudioHle::audio_thread_main() {
+    HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool com_init = (hr_com == S_OK || hr_com == S_FALSE);
+    bool mf_init = SUCCEEDED(MFStartup(MF_VERSION));
+
+    constexpr uint32_t kOutRate = 44100u;
+    constexpr uint16_t kOutCh = 2u;
+    constexpr uint16_t kOutBits = 16u;
+    constexpr size_t kNumBufs = 4;
+    constexpr size_t kFramesPerBuf = 1024;
+    constexpr size_t kSamplesPerBuf = kFramesPerBuf * kOutCh;
+    constexpr DWORD kBytesPerBuf = static_cast<DWORD>(kSamplesPerBuf * sizeof(int16_t));
+
+    WAVEFORMATEX wfx{};
+    wfx.wFormatTag = WAVE_FORMAT_PCM;
+    wfx.nChannels = kOutCh;
+    wfx.nSamplesPerSec = kOutRate;
+    wfx.wBitsPerSample = kOutBits;
+    wfx.nBlockAlign = static_cast<WORD>(kOutCh * (kOutBits / 8u));
+    wfx.nAvgBytesPerSec = kOutRate * wfx.nBlockAlign;
+
+    HANDLE evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    HWAVEOUT hwo = nullptr;
+    MMRESULT res = waveOutOpen(&hwo, WAVE_MAPPER, &wfx,
+                               reinterpret_cast<DWORD_PTR>(evt), 0, CALLBACK_EVENT);
+    if (res != MMSYSERR_NOERROR || !hwo) {
+        std::printf("[AUDIO WARN] waveOutOpen failed (err=%u)\n", static_cast<unsigned>(res));
+        if (evt) CloseHandle(evt);
+        if (mf_init) MFShutdown();
+        if (com_init) CoUninitialize();
+        return;
+    }
+
+    std::array<WAVEHDR, kNumBufs> hdrs{};
+    std::array<std::vector<int16_t>, kNumBufs> bufs;
+    for (size_t i = 0; i < kNumBufs; ++i) {
+        bufs[i].assign(kSamplesPerBuf, 0);
+        hdrs[i].lpData = reinterpret_cast<LPSTR>(bufs[i].data());
+        hdrs[i].dwBufferLength = kBytesPerBuf;
+        waveOutPrepareHeader(hwo, &hdrs[i], sizeof(WAVEHDR));
+        waveOutWrite(hwo, &hdrs[i], sizeof(WAVEHDR));
+    }
+
+    IMFSourceReader* reader = nullptr;
+    std::wstring active_path;
+    bool active_is_temp = false;
+    bool active_repeat = false;
+    uint32_t src_rate = kOutRate;
+    uint32_t src_ch = kOutCh;
+    uint32_t src_bits = kOutBits;
+    std::deque<int16_t> pcm_q;
+    double resample_pos = 0.0;
+    uint64_t last_cmd_gen = 0;
+
+    auto close_reader = [&]() {
+        if (reader) {
+            reader->Release();
+            reader = nullptr;
+        }
+        if (active_is_temp && !active_path.empty()) {
+            std::error_code ec;
+            fs::remove(active_path, ec);
+        }
+        active_path.clear();
+        active_is_temp = false;
+        active_repeat = false;
+        pcm_q.clear();
+        resample_pos = 0.0;
+    };
+
+    auto open_reader = [&](const std::wstring& path, bool is_temp, bool repeat) -> bool {
+        close_reader();
+        if (!mf_init || path.empty()) return false;
+
+        HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), nullptr, &reader);
+        if (FAILED(hr) || !reader) {
+            std::printf("[AUDIO WARN] MFCreateSourceReaderFromURL failed hr=0x%08lx\n",
+                        static_cast<unsigned long>(hr));
+            close_reader();
+            return false;
+        }
+
+        IMFMediaType* mt = nullptr;
+        hr = MFCreateMediaType(&mt);
+        if (SUCCEEDED(hr) && mt) {
+            mt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+            mt->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+            hr = reader->SetCurrentMediaType(
+                static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr, mt);
+            mt->Release();
+        }
+        if (FAILED(hr)) {
+            std::printf("[AUDIO WARN] SetCurrentMediaType(PCM) failed hr=0x%08lx\n",
+                        static_cast<unsigned long>(hr));
+            close_reader();
+            return false;
+        }
+
+        IMFMediaType* cur_mt = nullptr;
+        if (SUCCEEDED(reader->GetCurrentMediaType(
+                static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), &cur_mt)) && cur_mt) {
+            UINT32 sr = 0, ch = 0, bps = 0;
+            if (SUCCEEDED(cur_mt->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sr)) && sr > 0) {
+                src_rate = sr;
+            } else {
+                src_rate = kOutRate;
+            }
+            if (SUCCEEDED(cur_mt->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &ch)) && ch > 0) {
+                src_ch = ch;
+            } else {
+                src_ch = kOutCh;
+            }
+            if (SUCCEEDED(cur_mt->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bps)) && bps > 0) {
+                src_bits = bps;
+            } else {
+                src_bits = 16u;
+            }
+            cur_mt->Release();
+        }
+
+        active_path = path;
+        active_is_temp = is_temp;
+        active_repeat = repeat;
+        return true;
+    };
+
+    auto decode_more = [&]() -> bool {
+        if (!reader) return false;
+        DWORD flags = 0;
+        IMFSample* sample = nullptr;
+        HRESULT hr = reader->ReadSample(
+            static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
+            0, nullptr, &flags, nullptr, &sample);
+        if (FAILED(hr)) {
+            if (sample) sample->Release();
+            close_reader();
+            track_ended_.store(true);
+            return false;
+        }
+        if (flags & MF_SOURCE_READERF_ENDOFSTREAM) {
+            if (sample) sample->Release();
+            if (active_repeat) {
+                static constexpr GUID kGuidNull{};
+                PROPVARIANT pv;
+                PropVariantInit(&pv);
+                pv.vt = VT_I8;
+                pv.hVal.QuadPart = 0;
+                reader->SetCurrentPosition(kGuidNull, pv);
+                PropVariantClear(&pv);
+                return true;
+            }
+            close_reader();
+            track_ended_.store(true);
+            return false;
+        }
+        if (!sample) return true;
+
+        IMFMediaBuffer* buf = nullptr;
+        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
+            BYTE* ptr = nullptr;
+            DWORD len = 0;
+            if (SUCCEEDED(buf->Lock(&ptr, nullptr, &len)) && ptr && len > 0) {
+                if (src_bits == 16u) {
+                    const int16_t* s = reinterpret_cast<const int16_t*>(ptr);
+                    size_t frames = len / (sizeof(int16_t) * src_ch);
+                    for (size_t i = 0; i < frames; ++i) {
+                        int16_t l = s[i * src_ch];
+                        int16_t r = (src_ch >= 2u) ? s[i * src_ch + 1] : l;
+                        pcm_q.push_back(l);
+                        pcm_q.push_back(r);
+                    }
+                } else if (src_bits == 8u) {
+                    size_t frames = len / src_ch;
+                    for (size_t i = 0; i < frames; ++i) {
+                        int16_t l = static_cast<int16_t>((static_cast<int>(ptr[i * src_ch]) - 128) << 8);
+                        int16_t r = (src_ch >= 2u)
+                            ? static_cast<int16_t>((static_cast<int>(ptr[i * src_ch + 1]) - 128) << 8)
+                            : l;
+                        pcm_q.push_back(l);
+                        pcm_q.push_back(r);
+                    }
+                }
+                buf->Unlock();
+            }
+            buf->Release();
+        }
+        sample->Release();
+        return true;
+    };
+
+    while (!thread_stop_.load()) {
+        WaitForSingleObject(evt, 20);
+        if (thread_stop_.load()) break;
+
+        bool paused = false;
+        {
+            std::lock_guard<std::mutex> lk(audio_mtx_);
+            if (cmd_gen_ != last_cmd_gen) {
+                last_cmd_gen = cmd_gen_;
+                if (pending_stop_) {
+                    close_reader();
+                    pending_stop_ = false;
+                } else if (!pending_path_.empty()) {
+                    std::wstring p = std::move(pending_path_);
+                    bool is_tmp = pending_is_temp_;
+                    bool rep = pending_repeat_;
+                    pending_path_.clear();
+                    if (!open_reader(p, is_tmp, rep)) {
+                        if (is_tmp) {
+                            std::error_code ec;
+                            fs::remove(p, ec);
+                        }
+                        track_ended_.store(true);
+                    }
+                }
+            }
+            if (pending_seek_ms_ >= 0 && reader) {
+                static constexpr GUID kGuidNull{};
+                PROPVARIANT pv;
+                PropVariantInit(&pv);
+                pv.vt = VT_I8;
+                pv.hVal.QuadPart = pending_seek_ms_ * 10000LL;
+                reader->SetCurrentPosition(kGuidNull, pv);
+                PropVariantClear(&pv);
+                pcm_q.clear();
+                resample_pos = 0.0;
+                pending_seek_ms_ = -1;
+            }
+            paused = audio_paused_;
+        }
+
+        for (size_t i = 0; i < kNumBufs; ++i) {
+            if (!(hdrs[i].dwFlags & WHDR_DONE)) {
+                continue;
+            }
+            std::fill(bufs[i].begin(), bufs[i].end(), 0);
+            if (reader && !paused) {
+                if (src_rate == kOutRate) {
+                    while (pcm_q.size() < kSamplesPerBuf && reader) {
+                        if (!decode_more()) break;
+                    }
+                    size_t avail = std::min(kSamplesPerBuf, pcm_q.size());
+                    for (size_t j = 0; j < avail; ++j) {
+                        bufs[i][j] = pcm_q.front();
+                        pcm_q.pop_front();
+                    }
+                } else {
+                    double step = static_cast<double>(src_rate) / static_cast<double>(kOutRate);
+                    for (size_t f = 0; f < kFramesPerBuf; ++f) {
+                        size_t idx = static_cast<size_t>(resample_pos);
+                        while (pcm_q.size() < (idx + 2u) * 2u && reader) {
+                            if (!decode_more()) break;
+                        }
+                        if (pcm_q.size() < (idx + 1u) * 2u) {
+                            break;
+                        }
+                        double frac = resample_pos - static_cast<double>(idx);
+                        int16_t l0 = pcm_q[idx * 2u];
+                        int16_t r0 = pcm_q[idx * 2u + 1u];
+                        int16_t l1 = (pcm_q.size() >= (idx + 2u) * 2u) ? pcm_q[(idx + 1u) * 2u] : l0;
+                        int16_t r1 = (pcm_q.size() >= (idx + 2u) * 2u) ? pcm_q[(idx + 1u) * 2u + 1u] : r0;
+                        bufs[i][f * 2u] = static_cast<int16_t>(l0 + (l1 - l0) * frac);
+                        bufs[i][f * 2u + 1u] = static_cast<int16_t>(r0 + (r1 - r0) * frac);
+                        resample_pos += step;
+                    }
+                    size_t consumed_frames = static_cast<size_t>(resample_pos);
+                    size_t drop = std::min(consumed_frames * 2u, pcm_q.size());
+                    for (size_t d = 0; d < drop; ++d) {
+                        pcm_q.pop_front();
+                    }
+                    resample_pos -= static_cast<double>(drop / 2u);
+                }
+            }
+            waveOutWrite(hwo, &hdrs[i], sizeof(WAVEHDR));
+        }
+    }
+
+    close_reader();
+    waveOutReset(hwo);
+    for (size_t i = 0; i < kNumBufs; ++i) {
+        waveOutUnprepareHeader(hwo, &hdrs[i], sizeof(WAVEHDR));
+    }
+    waveOutClose(hwo);
+    if (evt) CloseHandle(evt);
+    if (mf_init) MFShutdown();
+    if (com_init) CoUninitialize();
 }

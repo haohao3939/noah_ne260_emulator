@@ -43,7 +43,7 @@ public:
     // IRQ controller helpers (0x20000014 status, 0x20000018 mask)
     void set_irq_bit(uint32_t bit_mask);
     void clear_irq_bit(uint32_t bit_mask);
-    bool has_pending_irq() const;
+    inline bool has_pending_irq() const { return (irq_status_ & ~irq_mask_) != 0u; }
 
     const std::unordered_map<uint32_t, MmioAccessStat>& stats() const { return stats_; }
 
@@ -56,6 +56,9 @@ private:
 
     bool trace_ = false;
     bool poll_detect_enabled_ = true;
+
+    uint32_t irq_status_ = 0;
+    uint32_t irq_mask_ = 0;
 
     // Poll-loop detector
     uint32_t last_poll_pc_ = 0;
